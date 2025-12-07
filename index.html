@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Suggestion Box</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Font Awesome & Google Fonts -->
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, onSnapshot, doc, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- FIREBASE CONFIG ---
+        const firebaseConfig = {
+            apiKey: "AIzaSyDCRWCzBpUg3jBUtBtoZZw4XI029SCNkj4",
+            authDomain: "minehive-suggestion.firebaseapp.com",
+            projectId: "minehive-suggestion",
+            storageBucket: "minehive-suggestion.firebasestorage.app",
+            messagingSenderId: "649946689048",
+            appId: "1:649946689048:web:30b5ef98348673564d9d6d",
+            measurementId: "G-B576NKCHK9"
+        };        
+        const appId = new URLSearchParams(window.location.search).get('__app_id') || 'default-app';
+        
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+
+        let currentUser = null;
+        let isAdmin = false;
+        let unsubscribeSuggestions = null;
+
+        // --- AUTHENTICATION ---
+        signInAnonymously(auth).then(() => {
+            console.log("Connected anonymously to Firebase");
+        }).catch((error) => {
+            console.error("Auth Error:", error);
+            showToast("Connection failed", "error");
+        });
+
+        onAuthStateChanged(auth, (user) => {
+            if (user) {
+                currentUser = user;
+                // Enable form buttons
+                const submitBtn = document.getElementById('submitBtn');
+                if(submitBtn) {
+                    submitBtn.disabled = false;
+                    submitBtn.classList.remove('opacity-50', 'cursor-not-allowed');
+                }
+            }
+        });
+
+        // --- APP LOGIC ---
+
+        // 1. Submit Suggestion
+        window.submitSuggestion = async function(e) {
+            e.preventDefault();
+            
+            if (!currentUser) {
+                showToast("Connecting to server...", "warning");
+                return;
+            }
+
+            const message = document.getElementById('message').value;
+            const btn = document.getElementById('submitBtn');
+            const btnText = document.getElementById('btnText');
+            const btnIcon = document.getElementById('btnIcon');
+
+            if (!message.trim()) {
+                showToast("Please write something!", "error");
+                return;
+            }
+
+            // Loading state
+            btn.disabled = true;
+            btnText.textContent = "Sending...";
+            btnIcon.classList.add('animate-spin');
+            btnIcon.classList.replace('fa-paper-plane', 'fa-circle-notch');
+
+            try {
+                const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'suggestions');
+                
+                await addDoc(colRef, {
+                    message: message,
+                    createdAt: Date.now(), 
+                    isRead: false,
+                    userId: currentUser.uid 
+                });
+
+                showToast("Feedback sent successfully!", "success");
+                document.getElementById('suggestionForm').reset();
+                updateCharCount(document.getElementById('message'));
+            } catch (error) {
+                console.error("Error adding document: ", error);
+                showToast("Failed to send. Try again.", "error");
+            } finally {
+                // Reset button
+                btn.disabled = false;
+                btnText.textContent = "Send Feedback";
+                btnIcon.classList.remove('animate-spin');
+                btnIcon.classList.replace('fa-circle-notch', 'fa-paper-plane');
+            }
+        };
+
+        // 2. Admin Login (Client Side Gate)
+        window.toggleAdmin = function() {
+            const adminPanel = document.getElementById('adminPanel');
+            const userPanel = document.getElementById('userPanel');
+            const mainHeader = document.getElementById('mainHeader');
+            const modal = document.getElementById('loginModal');
+
+            if (isAdmin) {
+                // Logout
+                isAdmin = false;
+                if (unsubscribeSuggestions) unsubscribeSuggestions();
+                
+                adminPanel.classList.add('hidden');
+                
+                userPanel.classList.remove('hidden');
+                userPanel.classList.add('animate-slide-up');
+                
+                mainHeader.classList.remove('hidden');
+                mainHeader.classList.add('animate-slide-up');
+
+                showToast("Admin Logged Out", "success");
+            } else {
+                // Show Login Modal
+                modal.classList.remove('hidden');
+                document.getElementById('adminPass').focus();
+            }
+        };
+
+        window.checkPassword = function() {
+            const pass = document.getElementById('adminPass').value;
+            const modal = document.getElementById('loginModal');
+            
+            // Simple DEMO Password
+            if (pass === '@Minehive123') {
+                isAdmin = true;
+                modal.classList.add('hidden');
+                document.getElementById('adminPass').value = '';
+                
+                // Hide User Views
+                document.getElementById('userPanel').classList.add('hidden');
+                document.getElementById('mainHeader').classList.add('hidden');
+                
+                // Show Admin Views
+                document.getElementById('adminPanel').classList.remove('hidden');
+                document.getElementById('adminPanel').classList.add('animate-fade-in');
+                
+                showToast("Welcome Admin", "success");
+                loadSuggestions();
+            } else {
+                showToast("Invalid Password!", "error");
+                document.getElementById('adminPass').classList.add('shake');
+                setTimeout(() => document.getElementById('adminPass').classList.remove('shake'), 500);
+            }
+        };
+
+        window.closeModal = function() {
+            document.getElementById('loginModal').classList.add('hidden');
+        };
+
+        // 3. Load Data (Admin Only)
+        function loadSuggestions() {
+            if (!currentUser) return;
+            
+            const listContainer = document.getElementById('suggestionList');
+            const msgCount = document.getElementById('msgCount');
+            const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'suggestions');
+
+            unsubscribeSuggestions = onSnapshot(colRef, (snapshot) => {
+                const suggestions = [];
+                snapshot.forEach(doc => {
+                    suggestions.push({ id: doc.id, ...doc.data() });
+                });
+
+                // Update Counter
+                if(msgCount) msgCount.innerText = suggestions.length;
+
+                suggestions.sort((a, b) => b.createdAt - a.createdAt);
+
+                listContainer.innerHTML = '';
+                
+                if (suggestions.length === 0) {
+                    listContainer.innerHTML = `
+                        <div class="flex flex-col items-center justify-center py-20 text-slate-400">
+                            <div class="w-20 h-20 bg-slate-100 rounded-full flex items-center justify-center mb-4">
+                                <i class="fas fa-check text-3xl text-slate-300"></i>
+                            </div>
+                            <p class="font-medium text-slate-500">All caught up!</p>
+                            <p class="text-xs">No new feedback yet.</p>
+                        </div>
+                    `;
+                    return;
+                }
+
+                suggestions.forEach(item => {
+                    const dateObj = new Date(item.createdAt);
+                    const date = dateObj.toLocaleDateString('en-US', { day: 'numeric', month: 'short' });
+                    const time = dateObj.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+
+                    const card = document.createElement('div');
+                    card.className = `group bg-white p-5 rounded-2xl border border-slate-100 shadow-sm hover:shadow-md transition-all duration-300 relative overflow-hidden`;
+                    
+                    card.innerHTML = `
+                        <div class="absolute top-0 left-0 w-1 h-full bg-indigo-500 opacity-0 group-hover:opacity-100 transition-opacity"></div>
+                        <div class="flex justify-between items-start mb-3">
+                            <div class="flex items-center gap-2">
+                                <div class="w-8 h-8 rounded-full bg-indigo-50 flex items-center justify-center text-indigo-600 text-xs font-bold">
+                                    <i class="fas fa-user"></i>
+                                </div>
+                                <div class="flex flex-col">
+                                    <span class="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Anonymous</span>
+                                    <span class="text-xs text-slate-500 font-medium">${date} • ${time}</span>
+                                </div>
+                            </div>
+                            <button onclick="deleteSuggestion('${item.id}')" class="text-slate-300 hover:text-red-500 hover:bg-red-50 p-2 rounded-lg transition-all" title="Delete">
+                                <i class="fas fa-trash-alt"></i>
+                            </button>
+                        </div>
+                        <div class="pl-10">
+                            <p class="text-slate-700 text-sm leading-relaxed whitespace-pre-wrap">${item.message}</p>
+                        </div>
+                    `;
+                    listContainer.appendChild(card);
+                });
+            }, (error) => {
+                console.error("Error fetching suggestions:", error);
+                showToast("Failed to load data", "error");
+            });
+        }
+
+        window.deleteSuggestion = async function(docId) {
+            if(!confirm('Delete this feedback permanently?')) return;
+            try {
+                const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'suggestions', docId);
+                await deleteDoc(docRef);
+                showToast("Deleted successfully", "success");
+            } catch (err) {
+                showToast("Failed to delete", "error");
+            }
+        };
+
+        // --- UTILITIES ---
+        window.updateCharCount = function(textarea) {
+            const count = textarea.value.length;
+            const counter = document.getElementById('charCount');
+            counter.innerText = `${count} / 1000`;
+            if(count >= 1000) {
+                counter.classList.add('text-red-500', 'font-bold');
+            } else {
+                counter.classList.remove('text-red-500', 'font-bold');
+            }
+        };
+
+        window.showToast = function(msg, type = 'info') {
+            const toast = document.getElementById('toast');
+            const toastMsg = document.getElementById('toastMsg');
+            const toastIcon = document.getElementById('toastIcon');
+            
+            toastMsg.innerText = msg;
+            
+            // Icon & Color
+            if(type === 'success') {
+                toastIcon.className = 'fas fa-check-circle text-green-500 text-xl';
+                toastIcon.classList.remove('text-red-500', 'text-blue-500', 'text-yellow-500');
+            } else if (type === 'error') {
+                toastIcon.className = 'fas fa-exclamation-circle text-red-500 text-xl';
+                toastIcon.classList.remove('text-green-500', 'text-blue-500', 'text-yellow-500');
+            } else {
+                toastIcon.className = 'fas fa-info-circle text-blue-500 text-xl';
+                toastIcon.classList.remove('text-green-500', 'text-red-500', 'text-yellow-500');
+            }
+
+            toast.classList.remove('translate-y-24', 'opacity-0');
+            setTimeout(() => {
+                toast.classList.add('translate-y-24', 'opacity-0');
+            }, 3000);
+        };
+    </script>
+
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f8fafc; /* Slate 50 */
+            color: #1e293b; /* Slate 800 */
+        }
+
+        .animate-fade-in { animation: fadeIn 0.4s ease-out forwards; }
+        .animate-slide-up { animation: slideUp 0.5s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
+        
+        @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes slideUp { 
+            from { opacity: 0; transform: translateY(15px); } 
+            to { opacity: 1; transform: translateY(0); } 
+        }
+
+        .shake { animation: shake 0.4s cubic-bezier(.36,.07,.19,.97) both; }
+        @keyframes shake {
+            10%, 90% { transform: translate3d(-1px, 0, 0); }
+            20%, 80% { transform: translate3d(2px, 0, 0); }
+            30%, 50%, 70% { transform: translate3d(-3px, 0, 0); }
+            40%, 60% { transform: translate3d(3px, 0, 0); }
+        }
+
+        /* Custom Scrollbar for Admin Panel */
+        .custom-scrollbar::-webkit-scrollbar {
+            width: 6px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-track {
+            background: transparent;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb {
+            background-color: #e2e8f0;
+            border-radius: 20px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+            background-color: #cbd5e1;
+        }
+
+        textarea:focus, input:focus {
+            box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2); 
+        }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col items-center justify-center p-6 bg-slate-50 relative overflow-hidden">
+
+    <!-- Decorative background blobs -->
+    <div class="fixed top-0 left-0 w-full h-full overflow-hidden -z-10 pointer-events-none">
+        <div class="absolute top-[-10%] left-[-10%] w-96 h-96 bg-blue-100 rounded-full mix-blend-multiply filter blur-3xl opacity-70"></div>
+        <div class="absolute top-[-10%] right-[-10%] w-96 h-96 bg-purple-100 rounded-full mix-blend-multiply filter blur-3xl opacity-70"></div>
+        <div class="absolute bottom-[-20%] left-[20%] w-96 h-96 bg-indigo-100 rounded-full mix-blend-multiply filter blur-3xl opacity-70"></div>
+    </div>
+
+    <!-- MAIN CONTAINER -->
+    <main class="w-full max-w-lg relative z-10 transition-all duration-500">
+        
+        <!-- HEADER (Visible for User) -->
+        <div id="mainHeader" class="text-center mb-10 animate-slide-up">
+            <div class="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-white shadow-lg shadow-indigo-500/10 mb-6 text-indigo-600">
+                <i class="fas fa-comment-alt text-2xl"></i>
+            </div>
+            <h1 class="text-3xl font-bold tracking-tight text-slate-900 mb-2">
+                Skyblock Feedback
+            </h1>
+            <p class="text-slate-500 text-sm">
+                Share your thoughts with the admins anonymously.
+            </p>
+        </div>
+
+        <!-- USER PANEL (FORM) -->
+        <div id="userPanel" class="bg-white rounded-3xl p-8 shadow-2xl shadow-slate-200/50 animate-slide-up border border-slate-100" style="animation-delay: 0.1s">
+            
+            <form id="suggestionForm" onsubmit="submitSuggestion(event)" class="space-y-6">
+                <!-- Message Input -->
+                <div class="space-y-2">
+                    <label class="text-xs uppercase tracking-wider text-slate-500 font-bold ml-1">Your Message</label>
+                    <div class="relative">
+                        <textarea 
+                            id="message" 
+                            rows="6" 
+                            maxlength="1000"
+                            oninput="updateCharCount(this)"
+                            class="w-full bg-slate-50 text-slate-800 border border-slate-200 rounded-xl px-5 py-4 focus:outline-none focus:bg-white focus:border-indigo-500 transition-all resize-none placeholder-slate-400 text-sm"
+                            placeholder="Type whatever you want here..."></textarea>
+                    </div>
+                    <div class="flex justify-end">
+                        <span id="charCount" class="text-xs text-slate-400 font-medium transition-colors">0 / 1000</span>
+                    </div>
+                </div>
+
+                <!-- Submit Button -->
+                <button type="submit" id="submitBtn" disabled class="w-full py-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold shadow-lg shadow-indigo-500/30 transform active:scale-[0.98] transition-all duration-200 flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed">
+                    <span id="btnText">Send Feedback</span>
+                    <i id="btnIcon" class="fas fa-paper-plane text-sm"></i>
+                </button>
+
+                <div class="text-center pt-2">
+                    <p class="text-[11px] text-slate-400 flex items-center justify-center gap-1.5 font-medium">
+                        <i class="fas fa-lock text-slate-300"></i> Secure & Anonymous
+                    </p>
+                </div>
+            </form>
+        </div>
+
+        <!-- ADMIN PANEL (Revamped) -->
+        <!-- Hidden by default, replaces the entire main view content -->
+        <div id="adminPanel" class="bg-white rounded-3xl shadow-2xl shadow-slate-200/50 hidden relative flex flex-col border border-slate-100 overflow-hidden h-[600px]">
+            
+            <!-- Admin Header -->
+            <div class="bg-slate-900 p-6 flex justify-between items-center z-10">
+                <div class="flex items-center gap-3">
+                    <div class="w-10 h-10 rounded-xl bg-indigo-500 flex items-center justify-center text-white shadow-lg shadow-indigo-500/50">
+                        <i class="fas fa-shield-alt"></i>
+                    </div>
+                    <div>
+                        <h2 class="text-white font-bold text-lg leading-tight">Admin Console</h2>
+                        <p class="text-slate-400 text-xs">Manage Feedback</p>
+                    </div>
+                </div>
+                <button onclick="toggleAdmin()" class="group flex items-center gap-2 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 transition-colors border border-slate-700">
+                    <span class="text-xs font-medium text-slate-300 group-hover:text-white">Logout</span>
+                    <i class="fas fa-sign-out-alt text-slate-400 group-hover:text-white text-xs"></i>
+                </button>
+            </div>
+
+            <!-- Stats Bar -->
+            <div class="bg-slate-50 border-b border-slate-200 px-6 py-3 flex justify-between items-center">
+                <span class="text-xs font-bold text-slate-400 uppercase tracking-wider">Inbox</span>
+                <span class="bg-indigo-100 text-indigo-700 text-xs font-bold px-2.5 py-0.5 rounded-full border border-indigo-200">
+                    <span id="msgCount">0</span> Messages
+                </span>
+            </div>
+
+            <!-- List of Suggestions -->
+            <div id="suggestionList" class="flex-1 overflow-y-auto p-4 space-y-3 custom-scrollbar bg-slate-50/50">
+                <!-- Loading State -->
+                <div class="flex flex-col items-center justify-center h-full text-slate-400 animate-pulse">
+                    <i class="fas fa-circle-notch fa-spin text-2xl mb-2 text-indigo-300"></i>
+                    <p class="text-xs font-medium">Syncing data...</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- Admin Toggle Trigger (Footer) -->
+        <div class="mt-8 flex justify-center opacity-30 hover:opacity-100 transition-opacity">
+            <button onclick="toggleAdmin()" class="text-slate-400 hover:text-indigo-500 transition-colors p-2" title="Admin Login">
+                <i class="fas fa-fingerprint text-lg"></i>
+            </button>
+        </div>
+
+    </main>
+
+    <!-- ADMIN LOGIN MODAL -->
+    <div id="loginModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm hidden animate-fade-in p-4">
+        <div class="bg-white w-full max-w-sm rounded-2xl p-8 shadow-2xl transform transition-all scale-100 relative overflow-hidden">
+            <!-- Modal decor -->
+            <div class="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500"></div>
+
+            <div class="flex justify-between items-start mb-8">
+                <div>
+                    <h3 class="text-xl font-bold text-slate-900">Admin Access</h3>
+                    <p class="text-slate-500 text-xs mt-1">Enter passcode to view dashboard</p>
+                </div>
+                <button onclick="closeModal()" class="text-slate-300 hover:text-slate-500 bg-slate-50 p-2 rounded-full w-8 h-8 flex items-center justify-center transition-colors"><i class="fas fa-times"></i></button>
+            </div>
+            
+            <div class="relative">
+                <input type="password" id="adminPass" 
+                    class="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 pl-10 text-slate-800 mb-4 focus:outline-none focus:border-indigo-500 focus:bg-white transition-colors font-bold text-lg placeholder:font-normal placeholder:text-slate-400"
+                    placeholder="Passcode..."
+                    onkeypress="if(event.key === 'Enter') checkPassword()">
+                <i class="fas fa-key absolute left-4 top-4 text-slate-400"></i>
+            </div>
+            
+            <button onclick="checkPassword()" class="w-full bg-slate-900 text-white font-semibold py-3.5 rounded-xl hover:bg-slate-800 transition-colors shadow-lg shadow-slate-900/20 flex items-center justify-center gap-2">
+                <span>Unlock Dashboard</span>
+                <i class="fas fa-arrow-right text-xs"></i>
+            </button>
+        </div>
+    </div>
+
+    <!-- CUSTOM TOAST NOTIFICATION -->
+    <div id="toast" class="fixed bottom-8 z-50 bg-white px-6 py-4 rounded-xl flex items-center gap-4 border border-slate-100 transform translate-y-24 opacity-0 transition-all duration-500 shadow-[0_8px_30px_rgb(0,0,0,0.12)]">
+        <i id="toastIcon" class="fas fa-info-circle text-xl text-indigo-500"></i>
+        <span id="toastMsg" class="text-sm font-semibold text-slate-700">Notification</span>
+    </div>
+
+</body>
+</html>
